@@ -35,17 +35,22 @@ after the first flash.
 
 ## Hardware
 
+Built and tested on the **[Waveshare ESP32-S3-Touch-LCD-4B](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-4B)**
+("ESP32-S3 Smart 86 Box Development Board"), a 4" wall panel that fits a standard
+86-type wall box.
+
 | Part | Details |
 |---|---|
-| MCU | ESP32-S3 with octal PSRAM |
-| Display | 480x480 RGB panel, ST7701 driver (16-bit RGB565) |
-| Touch | GT911 (I²C 0x14) |
-| I/O expander | PCA9554 (I²C 0x20) — drives the display's init SPI pins |
-| Backlight | PWM on GPIO4 (inverted) |
+| MCU | ESP32-S3-WROOM-1-N16R8 (16 MB flash, 8 MB octal PSRAM) |
+| Display | 4" 480x480 IPS, ST7701 driver, 16-bit RGB interface |
+| Touch | GT911, 5-point capacitive (I²C 0x14) |
+| I/O expander | TCA9554 (I²C 0x20) — EXIO0/1/2 drive the display's init SPI (CS/MOSI/CLK) |
+| I²C bus | SDA GPIO47, SCL GPIO48 |
+| Backlight | PWM on GPIO4 |
 
-The pinout in `door-surveillance-screen.yaml` matches a common 4" 480x480 ESP32-S3
-panel (I²C on GPIO47/48, RGB data on GPIO1-2/8-14/17-18/21/38-42/45-46). Adjust the
-`display`, `i2c` and `output` sections if your board differs.
+The board also has an audio codec, microphones, an IMU, an RTC and a PMIC; this
+project does not use them. The configuration should work on other ST7701 480x480
+ESP32-S3 panels after adjusting the `display`, `i2c`, `pca9554` and `output` sections.
 
 ## Repository layout
 

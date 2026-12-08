@@ -1,5 +1,5 @@
 # =========================================================
-# DOOR SURVEILLANCE SCREEN
+# DOOR SURVEILLANCE SCREEN  (Waveshare ESP32-S3-Touch-LCD-4B)
 # =========================================================
 # After the first flash, everything is configured in Home Assistant on the
 # device page, under "Configuration":
@@ -42,7 +42,7 @@ esphome:
     - door_screen/weather_scene.h
 
   on_boot:
-    # ST7701 panel init over bit-banged SPI (pins are on the PCA9554 expander)
+    # ST7701 panel init over bit-banged SPI (pins are on the TCA9554 expander, EXIO0-2)
     - priority: 200
       then:
         - lambda: |-
