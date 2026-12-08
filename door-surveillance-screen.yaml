@@ -1,13 +1,48 @@
+# =========================================================
+# DOOR SURVEILLANCE SCREEN
+# =========================================================
+# After the first flash, everything is configured in Home Assistant on the
+# device page, under "Configuration":
+#   - Motion Sensors (multi-select: picking a sensor adds it, picking a ✓ one removes it)
+#   - Door Sensor, Weather, Button (picked from lists; no button is shown if empty)
+#   - Camera Stream URL, Screen Timeout
+#   - Day / Night Brightness, Keep On While Motion, Button: Hold to Run
+# Nothing is needed on the Home Assistant side (no scripts or helpers): the
+# device asks HA for the entity lists through its own action
+# (esphome.<device>_load_entity_lists). The device must be allowed to perform
+# Home Assistant actions: Settings > Devices > ESPHome > device > Configure.
+#
+# The values below are only the defaults used on the FIRST boot.
+substitutions:
+  device_name: door-surveillance-screen
+  friendly_name: Door Screen
+
+  # MJPEG stream, 480x480 (see go2rtc.yaml.example)
+  camera_stream_url: "http://homeassistant.local:1984/api/stream.mjpeg?src=door_panel"
+  # Comma separated, without the "binary_sensor." prefix, e.g. "front_door_motion,doorbell"
+  default_motion_sensors: ""
+  default_door_sensor: ""   # e.g. "binary_sensor.front_door"
+  default_weather: ""       # e.g. "weather.home"
+  default_button: ""        # e.g. "Gate (script.open_gate)"
+
+  screen_timeout: "30"      # seconds
+  day_brightness: "80"      # %
+  night_brightness: "25"    # %
+
 external_components:
   - source:
       type: local
       path: components
 
 esphome:
-  name: door-surveillance-screen
-  friendly_name: Door Surveillance Screen
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  includes:
+    - door_screen/door_screen.h
+    - door_screen/weather_scene.h
 
   on_boot:
+    # ST7701 panel init over bit-banged SPI (pins are on the PCA9554 expander)
     - priority: 200
       then:
         - lambda: |-
@@ -41,10 +76,10 @@ esphome:
             cmd(0xC1); dat(0x0D); dat(0x02);
             cmd(0xC2); dat(0x21); dat(0x08);
             cmd(0xCD); dat(0x08);
-            
+
             cmd(0xB0); dat(0x00); dat(0x11); dat(0x18); dat(0x0E); dat(0x11); dat(0x06); dat(0x07); dat(0x08); dat(0x07); dat(0x22); dat(0x04); dat(0x12); dat(0x0F); dat(0xAA); dat(0x31); dat(0x18);
             cmd(0xB1); dat(0x00); dat(0x11); dat(0x19); dat(0x0E); dat(0x12); dat(0x07); dat(0x08); dat(0x08); dat(0x08); dat(0x22); dat(0x04); dat(0x11); dat(0x11); dat(0xA9); dat(0x32); dat(0x18);
-            
+
             cmd(0xFF); dat(0x77); dat(0x01); dat(0x00); dat(0x00); dat(0x11);
             cmd(0xB0); dat(0x60);
             cmd(0xB1); dat(0x30);
@@ -81,6 +116,35 @@ esphome:
         - delay: 300ms
         - switch.turn_off: screen_switch
 
+    # Apply settings: camera URL, menus, HA subscriptions
+    - priority: -100
+      then:
+        - lambda: |-
+            // Camera stream
+            std::string url = id(camera_url_text).state;
+            if (url.empty()) url = "${camera_stream_url}";
+            id(camera_stream).set_url(url);
+
+            // On every state change from HA, recompute the screen state from the cache
+            door_screen::on_state_change() = [](const std::string &) { id(apply_states).execute(); };
+
+            // Watch the selected entities (subscriptions are sent when HA connects)
+            auto motion = door_screen::motion_list(id(motion_ids).state);
+            for (const auto &m : motion) door_screen::watch(m);
+            door_screen::watch(door_screen::id_from_option(id(door_sensor_id).state));
+            door_screen::watch_weather(door_screen::id_from_option(id(weather_id).state));
+
+            // Menus: until the lists arrive from HA, only the selected entities are shown
+            door_screen::setup_multi_menu(id(sel_motion_sensors), motion);
+            door_screen::setup_single_menu(id(sel_door_sensor), id(door_sensor_id).state);
+            door_screen::setup_single_menu(id(sel_weather), id(weather_id).state);
+            door_screen::setup_single_menu(id(sel_button), id(button_entity).state);
+
+            id(update_button).execute();
+            id(front_motion).publish_state(false);
+            id(apply_states).execute();
+            id(settings_ready) = true;
+
 esp32:
   variant: esp32s3
   framework:
@@ -100,7 +164,44 @@ logger:
 
 api:
   encryption:
-    key: "YOUR_API_KEY_HERE"
+    key: !secret door_screen_api_key
+  # Menu lists: the device asks HA to call this action (request_entity_lists);
+  # HA renders the templates and sends the lists here (one "Name (entity)" per line).
+  actions:
+    - action: load_entity_lists
+      variables:
+        binary_list: string
+        weather_list: string
+        button_list: string
+      then:
+        - lambda: |-
+            using namespace door_screen;
+            auto l_binary = split(to_string(binary_list), '\n');
+            auto l_weather = split(to_string(weather_list), '\n');
+            auto l_button = split(to_string(button_list), '\n');
+            ESP_LOGI("settings", "Lists received: %u binary, %u weather, %u button",
+                     (unsigned) l_binary.size(), (unsigned) l_weather.size(), (unsigned) l_button.size());
+            store_list(id(sel_motion_sensors), l_binary);
+            store_list(id(sel_door_sensor), l_binary);
+            store_list(id(sel_weather), l_weather);
+            store_list(id(sel_button), l_button);
+            setup_multi_menu(id(sel_motion_sensors), motion_list(id(motion_ids).state));
+            setup_single_menu(id(sel_door_sensor), id(door_sensor_id).state);
+            setup_single_menu(id(sel_weather), id(weather_id).state);
+            setup_single_menu(id(sel_button), id(button_entity).state);
+            id(update_button).execute();
+            id(lists_loaded) = true;
+        # HA only reads new select options when it reconnects
+        - script.execute: refresh_ha
+
+  # Request the menu lists once HA connects
+  on_client_connected:
+    - if:
+        condition:
+          lambda: "return !id(lists_loaded);"
+        then:
+          - delay: 3s
+          - script.execute: request_entity_lists
 
 ota:
   - platform: esphome
@@ -109,13 +210,13 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   ap:
-    ssid: "Door Screen Fallback"
-    password: "YOUR_FALLBACK_PASSWORD_HERE"
+    ssid: "${friendly_name}"
+    password: !secret door_screen_ap_password
 
 captive_portal:
 
 http_request:
-  useragent: esphome/door-surveillance-screen
+  useragent: esphome/${device_name}
   timeout: 5s
 
 # =========================================================
@@ -126,7 +227,7 @@ time:
     id: ha_time
 
 # =========================================================
-# I2C
+# I2C / GPIO EXPANDER / SPI
 # =========================================================
 i2c:
   - id: bus_a
@@ -134,17 +235,11 @@ i2c:
     scl: GPIO48
     frequency: 100kHz
 
-# =========================================================
-# PCA9554
-# =========================================================
 pca9554:
   - id: expander
     i2c_id: bus_a
     address: 0x20
 
-# =========================================================
-# SPI
-# =========================================================
 spi:
   - id: display_spi
     interface: software
@@ -176,410 +271,418 @@ light:
     default_transition_length: 0s
 
 # =========================================================
-# FONTS (ULTRA-LIGHT RAM DIET VERSION)
+# FONTS
 # =========================================================
 font:
   - file: "gfonts://Roboto"
     id: roboto_16
     size: 16
     bpp: 1
-    glyphs: "ABCÇDEFGĞHIİJKLMNOÖPRSŞTUÜVYZabcçdefgğhıijklmnoöprsştuüvyz0123456789.,:°%/- "
+    glyphs: &text_glyphs "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;!?'\"()[]&+-_/#@*%°·…ÄÖÜäöüßÉÈÊËéèêëÀÂàâÇçÎÏîïÔôÛÙûùÑñÁÍÓÚáíóúĞğİıŞş"
 
   - file: "gfonts://Roboto@500"
     id: roboto_18
     size: 18
     bpp: 1
-    glyphs: "ABCÇDEFGĞHIİJKLMNOÖPRSŞTUÜVYZabcçdefgğhıijklmnoöprsştuüvyz0123456789.,:°%/- "
+    glyphs: *text_glyphs
 
+  # The button label comes from the entity name, so this font has the same wide set
   - file: "gfonts://Roboto@700"
     id: roboto_22
     size: 22
     bpp: 1
-    glyphs: "ABCÇDEFGĞHIİJKLMNOÖPRSŞTUÜVYZabcçdefgğhıijklmnoöprsştuüvyz0123456789.,:°%/- "
+    glyphs: *text_glyphs
 
-  - file: "gfonts://Roboto@700"
-    id: roboto_52
-    size: 52
-    bpp: 1
-    glyphs: "0123456789.,-°C"
+  # Weather page: large clock and temperature (anti-aliased)
+  - file: "gfonts://Roboto@300"
+    id: clock_font
+    size: 64
+    bpp: 4
+    glyphs: "0123456789:-"
 
-  - file: "fonts/materialdesignicons-webfont.ttf"
-    id: weather_icon_96
-    size: 96
-    bpp: 1
+  - file: "gfonts://Roboto@400"
+    id: temp_font
+    size: 80
+    bpp: 4
+    glyphs: "0123456789-°"
+
+  # Forecast icons (Material Design Icons, downloaded at compile time)
+  - file:
+      type: web
+      url: "https://github.com/Templarian/MaterialDesign-Webfont/raw/master/fonts/materialdesignicons-webfont.ttf"
+    id: weather_icon_34
+    size: 34
+    bpp: 4
     glyphs:
-      - "\U000F0594"
-      - "\U000F0590"
-      - "\U000F0F2F"
-      - "\U000F0591"
-      - "\U000F0592"
-      - "\U000F0593"
-      - "\U000F067E"
-      - "\U000F0595"
-      - "\U000F0596"
-      - "\U000F0597"
-      - "\U000F0598"
-      - "\U000F067F"
-      - "\U000F0599"
-      - "\U000F059D"
-      - "\U000F059E"
-      - "\U000F14E4"
-
-  - file: "fonts/materialdesignicons-webfont.ttf"
-    id: weather_icon_52
-    size: 52
-    bpp: 1
-    glyphs:
-      - "\U000F0594"
-      - "\U000F0590"
-      - "\U000F0F2F"
-      - "\U000F0591"
-      - "\U000F0592"
-      - "\U000F0593"
-      - "\U000F067E"
-      - "\U000F0595"
-      - "\U000F0596"
-      - "\U000F0597"
-      - "\U000F0598"
-      - "\U000F067F"
-      - "\U000F0599"
-      - "\U000F059D"
-      - "\U000F059E"
-      - "\U000F14E4"
+      - "\U000F0594" # weather-night
+      - "\U000F0590" # weather-cloudy
+      - "\U000F0591" # weather-fog
+      - "\U000F067E" # weather-lightning-rainy
+      - "\U000F0595" # weather-partly-cloudy
+      - "\U000F0596" # weather-pouring
+      - "\U000F0597" # weather-rainy
+      - "\U000F0598" # weather-snowy
+      - "\U000F0599" # weather-sunny
+      - "\U000F14E4" # weather-cloudy-clock (unknown)
 
 # =========================================================
-# HOME ASSISTANT WEATHER SENSORS
+# GLOBALS
+# =========================================================
+globals:
+  # Screen page: 0 off, 1 weather, 2 camera
+  - id: current_page
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+  - id: settings_ready
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: lists_loaded
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  # When the camera page was opened (for the "no picture" warning)
+  - id: camera_opened_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+  # Forecast (first 6 entries; works with hourly and 3-hourly providers)
+  - id: forecast_count
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: forecast_temperature
+    type: float[6]
+    restore_value: no
+  - id: forecast_hour
+    type: int[6]
+    restore_value: no
+  - id: forecast_icon
+    type: std::string[6]
+    restore_value: no
+
+# =========================================================
+# WEATHER (from the selected HA weather entity)
 # =========================================================
 sensor:
-  - platform: homeassistant
-    id: weather_temp
-    entity_id: weather.your_weather_entity_hourly
-    attribute: temperature
+  - platform: template
+    id: wx_temperature
+    internal: true
+    update_interval: never
     on_value:
       - lvgl.label.update:
           id: weather_temperature
           text:
-            format: "%.1f°C"
+            format: "%.0f°"
             args: [ "x" ]
 
-  - platform: homeassistant
-    id: weather_hum
-    entity_id: weather.your_weather_entity_hourly
-    attribute: humidity
+  - platform: template
+    id: wx_humidity
+    internal: true
+    update_interval: never
     on_value:
-      - lvgl.label.update:
-          id: weather_humidity
-          text:
-            format: "Humidity: %.0f%%"
-            args: [ "x" ]
+      - script.execute: update_weather_details
 
-  - platform: homeassistant
-    id: weather_pres
-    entity_id: weather.your_weather_entity_hourly
-    attribute: pressure
+  - platform: template
+    id: wx_pressure
+    internal: true
+    update_interval: never
     on_value:
       - lvgl.label.update:
           id: weather_pressure
           text:
-            format: "Pressure: %.1f hPa"
+            format: "Pressure %.0f hPa"
             args: [ "x" ]
 
-  - platform: homeassistant
-    id: weather_wind_spd
-    entity_id: weather.your_weather_entity_hourly
-    attribute: wind_speed
+  - platform: template
+    id: wx_wind
+    internal: true
+    update_interval: never
     on_value:
-      - lvgl.label.update:
-          id: weather_wind
-          text:
-            format: "Wind: %.1f km/h"
-            args: [ "x" ]
-        
-# =========================================================
-# CURRENT WEATHER CONDITION (COLORED)
-# =========================================================
+      - script.execute: update_weather_details
+
+  # ---------------- Diagnostics ----------------
+  - platform: template
+    name: "Camera Frame Rate"
+    icon: "mdi:filmstrip"
+    entity_category: diagnostic
+    unit_of_measurement: fps
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      static uint32_t last_frames = 0, last_ms = 0;
+      uint32_t frames = id(camera_stream).get_frame_count(), ms = millis();
+      float fps = last_ms == 0 ? 0.0f : (frames - last_frames) * 1000.0f / (ms - last_ms);
+      last_frames = frames; last_ms = ms;
+      return fps;
+
+  - platform: template
+    name: "Camera Decode Errors"
+    icon: "mdi:image-broken-variant"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 60s
+    lambda: "return id(camera_stream).get_error_count();"
+
+  - platform: template
+    name: "Last Camera Frame"
+    icon: "mdi:timer-sand"
+    entity_category: diagnostic
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      uint32_t last = id(camera_stream).get_last_frame_ms();
+      if (last == 0) return NAN;
+      return (millis() - last) / 1000.0f;
+
 text_sensor:
-  - platform: homeassistant
-    id: current_weather_condition
-    entity_id: weather.your_weather_entity_hourly
+  - platform: template
+    id: wx_condition
+    internal: true
+    update_interval: never
     on_value:
-      then:
-        - lvgl.label.update:
-            id: weather_current_icon
-            text: !lambda |-
-              if (x == "sunny") return std::string("#FFC107 \U000F0599#");
-              if (x == "clear-night") return std::string("#5C6BC0 \U000F0594#");
-              if (x == "partlycloudy") return std::string("#FFE082 \U000F0595#");
-              if (x == "cloudy") return std::string("#B0BEC5 \U000F0590#");
-              if (x == "fog") return std::string("#90A4AE \U000F0591#");
-              if (x == "rainy") return std::string("#29B6F6 \U000F0597#");
-              if (x == "pouring") return std::string("#0288D1 \U000F0596#");
-              if (x == "lightning" || x == "lightning-rainy") return std::string("#FFA000 \U000F067E#");
-              if (x == "snowy" || x == "snowy-rainy") return std::string("#E1F5FE \U000F0598#");
-              return std::string("#FFFFFF \U000F14E4#");
+      - lambda: |-
+          door_screen::scene().set_condition(x, id(sun_state).state == "below_horizon");
+      - lvgl.label.update:
+          id: weather_condition_text
+          text: !lambda "return std::string(door_screen::weather_text(x));"
 
-        - lvgl.label.update:
-            id: weather_condition_text
-            text: !lambda |-
-              if (x == "sunny") return std::string("Sunny");
-              if (x == "clear-night") return std::string("Clear");
-              if (x == "partlycloudy") return std::string("Partly Cloudy");
-              if (x == "cloudy") return std::string("Cloudy");
-              if (x == "fog") return std::string("Fog");
-              if (x == "hail") return std::string("Hail");
-              if (x == "lightning") return std::string("Lightning");
-              if (x == "lightning-rainy") return std::string("Thunderstorm");
-              if (x == "pouring") return std::string("Heavy Rain");
-              if (x == "rainy") return std::string("Rainy");
-              if (x == "snowy") return std::string("Snowy");
-              if (x == "snowy-rainy") return std::string("Sleet");
-              if (x == "windy" || x == "windy-variant") return std::string("Windy");
-              return std::string("Weather");
-              
+  # For day/night brightness and the night sky
+  - platform: homeassistant
+    id: sun_state
+    entity_id: sun.sun
+    internal: true
+    on_value:
+      - script.execute: apply_brightness
+      - lambda: |-
+          door_screen::scene().set_condition(id(wx_condition).state, x == "below_horizon");
+
 # =========================================================
-# DOOR STATUS & AUTO WEATHER CONDITIONS
+# DOOR AND MOTION
 # =========================================================
 binary_sensor:
-  - platform: homeassistant
+  # On while any of the selected motion sensors is on
+  - platform: template
+    name: "Front Door Motion"
+    id: front_motion
+    device_class: motion
+    on_press:
+      - if:
+          condition:
+            switch.is_on: auto_camera
+          then:
+            - script.execute: show_camera_page
+
+  # The selected door sensor
+  - platform: template
     id: door_open
-    entity_id: binary_sensor.your_door_sensor
+    internal: true
     on_state:
       then:
         - if:
             condition:
               and:
                 - binary_sensor.is_on: door_open
-                - switch.is_on: allow_auto_weather
+                - switch.is_on: auto_weather
             then:
-              - script.execute: open_weather_screen
+              - script.execute: show_weather_page
 
 # =========================================================
-# FORECAST GLOBAL VARIABLES & PAGE MEMORY
+# CONFIGURATION: ENTITIES PICKED FROM HA
 # =========================================================
-globals:
-  - id: current_page
-    type: int
-    restore_value: no
-    initial_value: "0"
-
-  - id: forecast_count
-    type: int
-    restore_value: no
-    initial_value: "0"
-  - id: forecast_temperature
-    type: float[8]
-    restore_value: no
-  - id: forecast_hour
-    type: int[8]
-    restore_value: no
-  - id: forecast_icon
-    type: std::string[8]
-    restore_value: no
-
-# =========================================================
-# FORECAST SCREEN UPDATE & JSON FETCH
-# =========================================================
-script:
-  # -------------------------------------------------------
-  # Update Forecast Labels
-  # -------------------------------------------------------
-  - id: weather_ui_update
-    mode: restart
-    then:
-      - lvgl.label.update:
-          id: fc_hour_1
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[0]" ] }
-      - lvgl.label.update:
-          id: fc_icon_1
-          text: !lambda return id(forecast_icon)[0];
-      - lvgl.label.update:
-          id: fc_temp_1
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[0]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_2
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[1]" ] }
-      - lvgl.label.update:
-          id: fc_icon_2
-          text: !lambda return id(forecast_icon)[1];
-      - lvgl.label.update:
-          id: fc_temp_2
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[1]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_3
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[2]" ] }
-      - lvgl.label.update:
-          id: fc_icon_3
-          text: !lambda return id(forecast_icon)[2];
-      - lvgl.label.update:
-          id: fc_temp_3
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[2]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_4
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[3]" ] }
-      - lvgl.label.update:
-          id: fc_icon_4
-          text: !lambda return id(forecast_icon)[3];
-      - lvgl.label.update:
-          id: fc_temp_4
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[3]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_5
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[4]" ] }
-      - lvgl.label.update:
-          id: fc_icon_5
-          text: !lambda return id(forecast_icon)[4];
-      - lvgl.label.update:
-          id: fc_temp_5
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[4]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_6
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[5]" ] }
-      - lvgl.label.update:
-          id: fc_icon_6
-          text: !lambda return id(forecast_icon)[5];
-      - lvgl.label.update:
-          id: fc_temp_6
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[5]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_7
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[6]" ] }
-      - lvgl.label.update:
-          id: fc_icon_7
-          text: !lambda return id(forecast_icon)[6];
-      - lvgl.label.update:
-          id: fc_temp_7
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[6]" ] }
-
-      - lvgl.label.update:
-          id: fc_hour_8
-          text: { format: "%02d:00", args: [ "id(forecast_hour)[7]" ] }
-      - lvgl.label.update:
-          id: fc_icon_8
-          text: !lambda return id(forecast_icon)[7];
-      - lvgl.label.update:
-          id: fc_temp_8
-          text: { format: "%.0f°", args: [ "id(forecast_temperature)[7]" ] }
-
-  # -------------------------------------------------------
-  # Fetch Forecast from HA
-  # -------------------------------------------------------
-  - id: weather_fetch
-    mode: restart
-    then:
-      - homeassistant.action:
-          action: weather.get_forecasts
-          data:
-            entity_id: weather.your_weather_entity_hourly
-            type: hourly
-          capture_response: true
-          on_success:
-            then:
-            - lambda: |-
-                  JsonArrayConst forecasts = response["response"]["weather.your_weather_entity_hourly"]["forecast"];
-                  id(forecast_count) = 0;
-
-                  for (JsonObjectConst item : forecasts) {
-                    if (id(forecast_count) >= 8) break;
-                    int i = id(forecast_count);
-                    
-                    id(forecast_temperature)[i] = item["temperature"].as<float>();
-                    std::string datetime = item["datetime"].as<std::string>();
-                    std::string condition = item["condition"].as<std::string>();
-                    
-                    int hour = 0;
-                    if (datetime.length() >= 13) {
-                      hour = atoi(datetime.substr(11, 2).c_str());
-                    }
-                    // Adjust to your local timezone (e.g., +3 for TRT)
-                    hour += 3; 
-                    if (hour >= 24) hour -= 24;
-                    id(forecast_hour)[i] = hour;
-
-                    if (condition == "sunny") id(forecast_icon)[i] = "#FFC107 \U000F0599#";
-                    else if (condition == "clear-night") id(forecast_icon)[i] = "#5C6BC0 \U000F0594#";
-                    else if (condition == "partlycloudy") id(forecast_icon)[i] = "#FFE082 \U000F0595#";
-                    else if (condition == "cloudy") id(forecast_icon)[i] = "#B0BEC5 \U000F0590#";
-                    else if (condition == "fog") id(forecast_icon)[i] = "#90A4AE \U000F0591#";
-                    else if (condition == "rainy") id(forecast_icon)[i] = "#29B6F6 \U000F0597#";
-                    else if (condition == "pouring") id(forecast_icon)[i] = "#0288D1 \U000F0596#";
-                    else if (condition == "lightning" || condition == "lightning-rainy") id(forecast_icon)[i] = "#FFA000 \U000F067E#";
-                    else if (condition == "snowy" || condition == "snowy-rainy") id(forecast_icon)[i] = "#E1F5FE \U000F0598#";
-                    else id(forecast_icon)[i] = "#FFFFFF \U000F14E4#";
-
-                    id(forecast_count)++;
-                  }
-                  ESP_LOGI("weather", "Forecast fetched: %d records", id(forecast_count));
-            - script.execute: weather_ui_update
-          on_error:
-            then:
-              - logger.log:
-                  level: WARN
-                  format: "weather.get_forecasts failed"
-
-  # =======================================================
-  # OPEN WEATHER SCREEN
-  # =======================================================
-  - id: open_weather_screen
-    mode: restart
-    then:
-      - globals.set:
-          id: current_page
-          value: '1'
-      - light.turn_on:
-          id: display_backlight
-          brightness: 80%
+# The menus (select) list entities from HA; the choice is stored in the hidden
+# text entities below and survives reboots.
+select:
+  # Multi-select: picking a sensor adds it (✓), picking a selected one removes it.
+  # The ✓ marks update in HA a few seconds after the menu closes.
+  - platform: template
+    name: "Motion Sensors"
+    id: sel_motion_sensors
+    icon: "mdi:motion-sensor"
+    entity_category: config
+    options: ["— No sensors selected —"]
+    set_action:
       - lambda: |-
-          id(camera_stream).set_stream_active(false);
-      - lvgl.page.show:
-          id: weather_page
-          animation: MOVE_RIGHT
-          time: 250ms
-      - script.execute: weather_fetch
-      - switch.template.publish:
-          id: screen_switch
-          state: ON
-      - script.execute: auto_turn_off_screen
+          auto selected = door_screen::motion_list(id(motion_ids).state);
+          auto updated = door_screen::toggle_multi(selected, std::string(x.c_str(), x.size()));
+          std::string stored = door_screen::motion_store(updated);
+          if (stored.size() > 255) {
+            ESP_LOGW("settings", "Too many motion sensors selected (max ~12)");
+            door_screen::setup_multi_menu(id(sel_motion_sensors), selected);
+            return;
+          }
+          id(motion_ids).make_call().set_value(stored).perform();
 
-  # =======================================================
-  # OPEN CAMERA SCREEN
-  # =======================================================
-  - id: open_camera_screen
-    mode: restart
-    then:
-      - globals.set:
-          id: current_page
-          value: '2'
-      - light.turn_on:
-          id: display_backlight
-          brightness: 80%
-      - lvgl.page.show:
-          id: camera_page
-          animation: MOVE_LEFT
-          time: 250ms
+  - platform: template
+    name: "Door Sensor"
+    id: sel_door_sensor
+    icon: "mdi:door-open"
+    entity_category: config
+    options: ["— None —"]
+    set_action:
       - lambda: |-
-          id(camera_stream).set_stream_active(true);
-      - switch.template.publish:
-          id: screen_switch
-          state: ON
-      - script.execute: auto_turn_off_screen
+          std::string s(x.c_str(), x.size());
+          id(door_sensor_id).make_call().set_value(door_screen::id_from_option(s)).perform();
+          id(sel_door_sensor).publish_state(s);
 
-  # =======================================================
-  # AUTO TURN OFF
-  # =======================================================
-  - id: auto_turn_off_screen
-    mode: restart
-    then:
-      - delay: 30s
-      - switch.turn_off: screen_switch
+  - platform: template
+    name: "Weather"
+    id: sel_weather
+    icon: "mdi:weather-partly-cloudy"
+    entity_category: config
+    options: ["— None —"]
+    set_action:
+      - lambda: |-
+          std::string s(x.c_str(), x.size());
+          id(weather_id).make_call().set_value(door_screen::id_from_option(s)).perform();
+          id(sel_weather).publish_state(s);
+
+  # Optional: button on the camera page (script, scene, button, switch, lock, cover)
+  - platform: template
+    name: "Button"
+    id: sel_button
+    icon: "mdi:gesture-tap-button"
+    entity_category: config
+    options: ["— None —"]
+    set_action:
+      - lambda: |-
+          std::string s(x.c_str(), x.size());
+          if (door_screen::id_from_option(s).empty()) s = "";
+          id(button_entity).make_call().set_value(s).perform();
+          id(sel_button).publish_state(s.empty() ? std::string(door_screen::NONE) : s);
+
+text:
+  # Visible: camera stream URL (MJPEG, 480x480)
+  - platform: template
+    name: "Camera Stream URL"
+    id: camera_url_text
+    icon: "mdi:cctv"
+    entity_category: config
+    mode: text
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: "${camera_stream_url}"
+    on_value:
+      - lambda: |-
+          if (!x.empty()) id(camera_stream).set_url(x);
+
+  # Hidden: where the menu choices are stored
+  # Selected motion sensors (comma separated, without the "binary_sensor." prefix)
+  - platform: template
+    id: motion_ids
+    name: "Motion Sensor IDs"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${default_motion_sensors}"
+    on_value:
+      - lambda: |-
+          if (!id(settings_ready)) return;
+          auto list = door_screen::motion_list(x);
+          for (const auto &m : list) door_screen::watch(m);
+          door_screen::setup_multi_menu(id(sel_motion_sensors), list);
+          id(apply_states).execute();
+          // Refresh the HA connection for the ✓ marks and new subscriptions
+          id(refresh_ha).execute();
+
+  - platform: template
+    id: door_sensor_id
+    name: "Door Sensor ID"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${default_door_sensor}"
+    on_value:
+      - lambda: |-
+          if (!id(settings_ready)) return;
+          if (door_screen::watch(x)) id(refresh_ha).execute();
+          id(apply_states).execute();
+
+  - platform: template
+    id: weather_id
+    name: "Weather ID"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${default_weather}"
+    on_value:
+      - lambda: |-
+          if (!id(settings_ready)) return;
+          if (door_screen::watch_weather(x)) id(refresh_ha).execute();
+          id(apply_states).execute();
+          if (id(current_page) == 1) id(weather_fetch).execute();
+
+  # On-screen button: full option text of the chosen entity ("Name (entity)"); hidden if empty
+  - platform: template
+    id: button_entity
+    name: "Button Entity"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${default_button}"
+    on_value:
+      - script.execute: update_button
+
+number:
+  - platform: template
+    name: "Screen Timeout"
+    id: screen_timeout_number
+    icon: "mdi:timer-outline"
+    entity_category: config
+    unit_of_measurement: s
+    min_value: 5
+    max_value: 300
+    step: 5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: ${screen_timeout}
+
+  - platform: template
+    name: "Day Brightness"
+    id: day_brightness_number
+    icon: "mdi:brightness-7"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 5
+    max_value: 100
+    step: 5
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: ${day_brightness}
+    on_value:
+      - script.execute: apply_brightness
+
+  - platform: template
+    name: "Night Brightness"
+    id: night_brightness_number
+    icon: "mdi:brightness-4"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 5
+    max_value: 100
+    step: 5
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: ${night_brightness}
+    on_value:
+      - script.execute: apply_brightness
 
 # =========================================================
-# SCREEN AND PERMISSION SWITCHES 
+# SCREEN AND PERMISSION SWITCHES
 # =========================================================
 switch:
   - platform: template
@@ -592,64 +695,430 @@ switch:
           condition:
             binary_sensor.is_on: door_open
           then:
-            - script.execute: open_weather_screen
+            - script.execute: show_weather_page
           else:
-            - script.execute: open_camera_screen
+            - script.execute: show_camera_page
     turn_off_action:
       - globals.set:
           id: current_page
           value: '0'
-      - script.stop: auto_turn_off_screen
+      - script.stop: auto_off_timer
       - light.turn_off:
           id: display_backlight
       - lambda: |-
           id(camera_stream).set_stream_active(false);
-      # SWITCH TO WEATHER IN BACKGROUND WHEN OFF (Anti-Flicker)
+          door_screen::scene().stop();
+      # Switch to the weather page in the background while off (no flicker)
       - lvgl.page.show:
           id: weather_page
           animation: NONE
 
-  # Auto permission when door opens
   - platform: template
-    name: "Auto Screen: Door Weather"
-    id: allow_auto_weather
+    name: "Auto Screen: Weather on Door Open"
+    id: auto_weather
     icon: "mdi:door-open"
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
 
-  # Auto permission for motion/bell automations
   - platform: template
-    name: "Auto Screen: Camera View"
-    id: allow_auto_camera
+    name: "Auto Screen: Camera on Motion"
+    id: auto_camera
     icon: "mdi:motion-sensor"
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
 
-# =========================================================
-# DIRECT CAMERA/WEATHER ACTION BUTTONS FROM HA
-# =========================================================
+  - platform: template
+    name: "Keep On While Motion"
+    id: keep_on_while_motion
+    icon: "mdi:timer-sync-outline"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # On: the button runs only on a long press (avoids accidental presses). Off: a single tap.
+  - platform: template
+    name: "Button: Hold to Run"
+    id: button_hold_to_run
+    icon: "mdi:gesture-tap-hold"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
 button:
   - platform: template
     name: "Show Camera"
-    id: show_camera_btn
+    id: show_camera
     icon: "mdi:cctv"
     on_press:
       - if:
           condition:
-            switch.is_on: allow_auto_camera
+            switch.is_on: auto_camera
           then:
-            - script.execute: open_camera_screen
+            - script.execute: show_camera_page
 
   - platform: template
     name: "Show Weather"
-    id: show_weather_btn
+    id: show_weather
     icon: "mdi:weather-partly-cloudy"
     on_press:
       - if:
           condition:
-            switch.is_on: allow_auto_weather
+            switch.is_on: auto_weather
           then:
-            - script.execute: open_weather_screen
+            - script.execute: show_weather_page
+
+# =========================================================
+# SCRIPTS
+# =========================================================
+script:
+  # -------------------------------------------------------
+  # Request the menu lists: HA calls this device's own "load_entity_lists"
+  # action with the templates below (no extra script needed in HA).
+  # This device's own entities (names starting with "${friendly_name}") are excluded.
+  # -------------------------------------------------------
+  - id: request_entity_lists
+    mode: single
+    then:
+      - homeassistant.action:
+          action: !lambda |-
+            std::string name = "${device_name}";
+            std::replace(name.begin(), name.end(), '-', '_');
+            return "esphome." + name + "_load_entity_lists";
+          data_template:
+            binary_list: |-
+              {%- set ns = namespace(l=[]) -%}
+              {%- for s in states.binary_sensor | rejectattr('name', 'match', '${friendly_name}') | sort(attribute='name') -%}
+              {%- set ns.l = ns.l + [s.name ~ ' (' ~ s.entity_id ~ ')'] -%}
+              {%- endfor -%}
+              {{ ns.l | join('\n') }}
+            weather_list: |-
+              {%- set ns = namespace(l=[]) -%}
+              {%- for s in states.weather | sort(attribute='name') -%}
+              {%- set ns.l = ns.l + [s.name ~ ' (' ~ s.entity_id ~ ')'] -%}
+              {%- endfor -%}
+              {{ ns.l | join('\n') }}
+            button_list: |-
+              {%- set ns = namespace(l=[]) -%}
+              {%- set candidates = (states.script | list) + (states.scene | list) + (states.lock | list)
+                    + (states.cover | list) + (states.switch | list)
+                    + (states.button | rejectattr('name', 'search', 'Identify|Effect|Reset|Restart|Reboot|Firmware') | list) -%}
+              {%- for s in candidates | rejectattr('name', 'match', '${friendly_name}') | sort(attribute='name') -%}
+              {%- set ns.l = ns.l + [s.name ~ ' (' ~ s.entity_id ~ ')'] -%}
+              {%- endfor -%}
+              {{ ns.l | join('\n') }}
+
+  # -------------------------------------------------------
+  # Refresh the HA connection (once for a burst of changes).
+  # HA only picks up new menu options and subscriptions when it reconnects.
+  # -------------------------------------------------------
+  - id: refresh_ha
+    mode: restart
+    then:
+      - delay: 4s
+      - lambda: "door_screen::refresh_ha_connection();"
+
+  # -------------------------------------------------------
+  # Compute motion, door and weather from the cached HA states
+  # -------------------------------------------------------
+  - id: apply_states
+    mode: restart
+    then:
+      - lambda: |-
+          using namespace door_screen;
+          bool motion = any_on(motion_list(id(motion_ids).state));
+          if (motion != id(front_motion).state) id(front_motion).publish_state(motion);
+
+          std::string door = id_from_option(id(door_sensor_id).state);
+          bool open = !door.empty() && state(door) == "on";
+          if (!id(door_open).has_state() || open != id(door_open).state) id(door_open).publish_state(open);
+
+          std::string wx = id_from_option(id(weather_id).state);
+          std::string condition = state(wx);
+          if (condition != id(wx_condition).state) id(wx_condition).publish_state(condition);
+          auto number = [&wx](const char *attribute, sensor::Sensor *s) {
+            auto v = parse_number<float>(state(wx + "#" + attribute));
+            if (v.has_value() && *v != s->state) s->publish_state(*v);
+          };
+          number("temperature", id(wx_temperature));
+          number("humidity", id(wx_humidity));
+          number("pressure", id(wx_pressure));
+          number("wind_speed", id(wx_wind));
+
+  # -------------------------------------------------------
+  # On-screen button: visible only if an entity is chosen; label = entity name
+  # -------------------------------------------------------
+  - id: update_button
+    mode: restart
+    then:
+      - lambda: |-
+          std::string choice = id(button_entity).state;
+          if (door_screen::id_from_option(choice).empty()) {
+            lv_obj_add_flag(id(screen_button), LV_OBJ_FLAG_HIDDEN);
+            return;
+          }
+          std::string name = door_screen::name_from_option(choice);
+          if (name.size() > 24) {  // Shorten without splitting a UTF-8 character
+            size_t n = 22;
+            while (n > 0 && (static_cast<uint8_t>(name[n]) & 0xC0) == 0x80) n--;
+            name = name.substr(0, n) + "..";
+          }
+          lv_label_set_text(id(screen_button_label), name.c_str());
+          lv_obj_remove_flag(id(screen_button), LV_OBJ_FLAG_HIDDEN);
+
+  # -------------------------------------------------------
+  # Brightness: night value after sunset, day value after sunrise
+  # -------------------------------------------------------
+  - id: apply_brightness
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_on: screen_switch
+          then:
+            - light.turn_on:
+                id: display_backlight
+                brightness: !lambda |-
+                  bool night = id(sun_state).state == "below_horizon";
+                  return (night ? id(night_brightness_number).state : id(day_brightness_number).state) / 100.0f;
+
+  # -------------------------------------------------------
+  # Update the forecast panel
+  # -------------------------------------------------------
+  - id: weather_ui_update
+    mode: restart
+    then:
+      - lambda: |-
+          lv_obj_t *hours[6] = {id(fc_hour_1), id(fc_hour_2), id(fc_hour_3), id(fc_hour_4), id(fc_hour_5), id(fc_hour_6)};
+          lv_obj_t *icons[6] = {id(fc_icon_1), id(fc_icon_2), id(fc_icon_3), id(fc_icon_4), id(fc_icon_5), id(fc_icon_6)};
+          lv_obj_t *temps[6] = {id(fc_temp_1), id(fc_temp_2), id(fc_temp_3), id(fc_temp_4), id(fc_temp_5), id(fc_temp_6)};
+          lv_obj_t *dots[6] = {id(fc_dot_1), id(fc_dot_2), id(fc_dot_3), id(fc_dot_4), id(fc_dot_5), id(fc_dot_6)};
+          int n = id(forecast_count);
+          char text[16];
+          for (int i = 0; i < 6; i++) {
+            if (i >= n) {
+              lv_label_set_text(hours[i], "");
+              lv_label_set_text(icons[i], "");
+              lv_label_set_text(temps[i], "");
+              continue;
+            }
+            if (id(forecast_hour)[i] < 0) snprintf(text, sizeof(text), "--:--");
+            else snprintf(text, sizeof(text), "%02d:00", id(forecast_hour)[i]);
+            lv_label_set_text(hours[i], text);
+            lv_label_set_text(icons[i], id(forecast_icon)[i].c_str());
+            snprintf(text, sizeof(text), "%.0f°", id(forecast_temperature)[i]);
+            lv_label_set_text(temps[i], text);
+          }
+          door_screen::update_curve(id(forecast_curve)->obj, dots, id(forecast_temperature), n, 75, 10, 40);
+
+  - id: update_weather_details
+    mode: restart
+    then:
+      - lambda: |-
+          char text[48];
+          float humidity = id(wx_humidity).state, wind = id(wx_wind).state;
+          if (std::isnan(humidity) && std::isnan(wind)) return;
+          if (std::isnan(wind)) snprintf(text, sizeof(text), "Humidity %.0f%%", humidity);
+          else if (std::isnan(humidity)) snprintf(text, sizeof(text), "Wind %.0f km/h", wind);
+          else snprintf(text, sizeof(text), "Humidity %.0f%% · Wind %.0f km/h", humidity, wind);
+          lv_label_set_text(id(weather_details), text);
+
+  - id: update_clock
+    mode: restart
+    then:
+      - lambda: |-
+          auto now = id(ha_time).now();
+          if (!now.is_valid()) return;
+          char text[8];
+          snprintf(text, sizeof(text), "%02d:%02d", now.hour, now.minute);
+          lv_label_set_text(id(clock_label), text);
+          lv_label_set_text(id(date_label), door_screen::format_date(now).c_str());
+
+  # -------------------------------------------------------
+  # Fetch the forecast from HA
+  # -------------------------------------------------------
+  - id: weather_fetch
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: "return !id(weather_id).state.empty();"
+          then:
+            - homeassistant.action:
+                action: weather.get_forecasts
+                data:
+                  entity_id: !lambda "return id(weather_id).state;"
+                  type: hourly
+                capture_response: true
+                on_success:
+                  then:
+                    - lambda: |-
+                        std::string entity = id(weather_id).state;
+                        JsonArrayConst forecasts = response["response"][entity]["forecast"];
+                        if (forecasts.isNull()) forecasts = response[entity]["forecast"];
+                        id(forecast_count) = 0;
+                        // Skip entries in the past (some providers only update every 3 hours)
+                        auto now = id(ha_time).now();
+                        time_t threshold = now.is_valid() ? now.timestamp - 3 * 3600 : 0;
+                        for (JsonObjectConst item : forecasts) {
+                          if (id(forecast_count) >= 6) break;
+                          time_t at = door_screen::iso_time(item["datetime"].as<std::string>());
+                          if (threshold != 0 && at != 0 && at <= threshold) continue;
+                          int i = id(forecast_count);
+                          id(forecast_temperature)[i] = item["temperature"].as<float>();
+                          // Hour in the device's time zone (DST aware)
+                          id(forecast_hour)[i] = door_screen::local_hour(item["datetime"].as<std::string>());
+                          id(forecast_icon)[i] = door_screen::weather_icon(item["condition"].as<std::string>());
+                          id(forecast_count)++;
+                        }
+                        ESP_LOGI("weather", "Forecast received: %d entries", id(forecast_count));
+                    - script.execute: weather_ui_update
+                on_error:
+                  then:
+                    - logger.log:
+                        level: WARN
+                        format: "weather.get_forecasts failed"
+
+  # -------------------------------------------------------
+  # SHOW THE WEATHER PAGE
+  # -------------------------------------------------------
+  - id: show_weather_page
+    mode: restart
+    then:
+      - globals.set:
+          id: current_page
+          value: '1'
+      - switch.template.publish:
+          id: screen_switch
+          state: ON
+      - script.execute: apply_brightness
+      - lambda: |-
+          id(camera_stream).set_stream_active(false);
+      - script.execute: update_clock
+      - lambda: "door_screen::scene().start();"
+      - lvgl.page.show:
+          id: weather_page
+          animation: MOVE_RIGHT
+          time: 250ms
+      - script.execute: weather_fetch
+      - script.execute: auto_off_timer
+
+  # -------------------------------------------------------
+  # SHOW THE CAMERA PAGE
+  # -------------------------------------------------------
+  - id: show_camera_page
+    mode: restart
+    then:
+      - globals.set:
+          id: current_page
+          value: '2'
+      - globals.set:
+          id: camera_opened_ms
+          value: !lambda "return millis();"
+      - switch.template.publish:
+          id: screen_switch
+          state: ON
+      - script.execute: apply_brightness
+      - lvgl.widget.hide: camera_status_label
+      - lambda: "door_screen::scene().stop();"
+      - lvgl.page.show:
+          id: camera_page
+          animation: MOVE_LEFT
+          time: 250ms
+      - lambda: |-
+          id(camera_stream).set_stream_active(true);
+      - script.execute: auto_off_timer
+
+  # -------------------------------------------------------
+  # ON-SCREEN BUTTON: run the chosen entity
+  # (scripts/scenes are run, buttons pressed, switches/lights/covers
+  #  toggled, locks unlocked)
+  # -------------------------------------------------------
+  - id: run_button
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: "return !door_screen::id_from_option(id(button_entity).state).empty();"
+          then:
+            - homeassistant.action:
+                action: !lambda "return door_screen::button_action(door_screen::id_from_option(id(button_entity).state));"
+                data:
+                  entity_id: !lambda "return door_screen::id_from_option(id(button_entity).state);"
+            - lvgl.label.update:
+                id: button_info_label
+                text: "Done"
+            - lvgl.widget.show: button_info_label
+            - script.execute: auto_off_timer
+            - delay: 3s
+            - lvgl.widget.hide: button_info_label
+
+  - id: button_hint
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: button_info_label
+          text: "Press and hold to run"
+      - lvgl.widget.show: button_info_label
+      - delay: 2s
+      - lvgl.widget.hide: button_info_label
+
+  # -------------------------------------------------------
+  # AUTO OFF
+  # -------------------------------------------------------
+  - id: auto_off_timer
+    mode: restart
+    then:
+      - delay: !lambda "return (uint32_t) id(screen_timeout_number).state * 1000;"
+      - switch.turn_off: screen_switch
+
+# =========================================================
+# PERIODIC TASKS
+# =========================================================
+interval:
+  # Keep the camera page on while there is motion
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            and:
+              - binary_sensor.is_on: front_motion
+              - switch.is_on: keep_on_while_motion
+              - lambda: "return id(current_page) == 2;"
+          then:
+            - script.execute: auto_off_timer
+
+  # Clock on the weather page
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: "return id(current_page) == 1;"
+          then:
+            - script.execute: update_clock
+
+  # Warn on screen if no camera picture arrives
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (id(current_page) != 2) return;
+          lv_obj_t *label = id(camera_status_label);
+          uint32_t now = millis();
+          uint32_t opened = id(camera_opened_ms);
+          uint32_t last = id(camera_stream).get_last_frame_ms();
+          bool got_frame = last != 0 && (int32_t) (last - opened) >= 0;
+          const char *message = nullptr;
+          if (!got_frame) {
+            if (now - opened > 4000) message = "No camera connection";
+            else if (now - opened > 1500) message = "Connecting...";
+          } else if (now - last > 4000) {
+            message = "No camera connection";
+          }
+          if (message != nullptr) {
+            lv_label_set_text(label, message);
+            lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
+          } else {
+            lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+          }
 
 # =========================================================
 # DISPLAY
@@ -688,9 +1157,6 @@ display:
       - [0x11]
       - [0x29]
 
-# =========================================================
-# TOUCH
-# =========================================================
 touchscreen:
   - platform: gt911
     id: touch_panel
@@ -700,17 +1166,17 @@ touchscreen:
     update_interval: 20ms
 
 # =========================================================
-# CAMERA STREAM
+# CAMERA STREAM (default URL; can be changed from HA)
 # =========================================================
 mjpeg_stream:
   id: camera_stream
-  url: "http://YOUR_GO2RTC_IP:1984/api/stream.mjpeg?src=YOUR_CAMERA_NAME"
+  url: "${camera_stream_url}"
   width: 480
   height: 480
   jpeg_buffer_size: 131072
 
 # =========================================================
-# LVGL DESIGN
+# LVGL UI
 # =========================================================
 lvgl:
   displays:
@@ -723,351 +1189,138 @@ lvgl:
     # WEATHER PAGE
     # =====================================================
     - id: weather_page
-      # Midnight blue gradient effect
-      bg_color: 0x0B192C        
-      bg_grad_color: 0x3A506B   
-      bg_grad_dir: VER
+      bg_color: 0x0B192C
       widgets:
-        
-        # -------------------------------------------------
-        # BIG CURRENT ICON & TEMP (LEFT SIDE)
-        # -------------------------------------------------
+        # Animated sky (colour, clouds, rain, snow, sun, stars, lightning).
+        # Its content is created by door_screen/weather_scene.h.
+        - obj:
+            id: weather_scene
+            x: 0
+            y: 0
+            width: 480
+            height: 480
+            bg_color: 0x0B192C
+            bg_grad_color: 0x3A506B
+            bg_grad_dir: VER
+            bg_opa: COVER
+            border_width: 0
+            radius: 0
+            pad_all: 0
+
+        # Clock and date (top left)
         - label:
-            id: weather_current_icon
-            x: 20
-            y: 30
-            width: 140
-            height: 100
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_96
-            text_align: CENTER
+            id: clock_label
+            x: 22
+            y: 10
+            text: "--:--"
+            text_font: clock_font
             text_color: 0xFFFFFF
-            
+
+        - label:
+            id: date_label
+            x: 26
+            y: 82
+            text: ""
+            text_font: roboto_18
+            text_color: 0xFFFFFF
+            text_opa: 80%
+
+        # Temperature and condition (top right)
         - label:
             id: weather_temperature
-            x: 20
-            y: 130
-            width: 140
-            text: "--.-°C"
-            text_font: roboto_22
-            text_align: CENTER
+            x: 230
+            y: 6
+            width: 228
+            text: "--°"
+            text_font: temp_font
+            text_align: RIGHT
             text_color: 0xFFFFFF
 
-        # -------------------------------------------------
-        # DETAILS (RIGHT SIDE)
-        # -------------------------------------------------
         - label:
             id: weather_condition_text
-            x: 180
-            y: 40
-            width: 280
+            x: 160
+            y: 96
+            width: 298
             text: "Weather"
             text_font: roboto_22
-            text_align: LEFT
+            text_align: RIGHT
             text_color: 0xFFFFFF
 
         - label:
-            id: weather_humidity
-            x: 180
-            y: 80
-            width: 280
-            text: "Humidity: --%"
+            id: weather_details
+            x: 160
+            y: 126
+            width: 298
+            text: ""
             text_font: roboto_16
-            text_align: LEFT
-            text_color: 0xAAAAAA
-
-        - label:
-            id: weather_wind
-            x: 180
-            y: 110
-            width: 280
-            text: "Wind: --.- km/h"
-            text_font: roboto_16
-            text_align: LEFT
-            text_color: 0xAAAAAA
+            text_align: RIGHT
+            text_color: 0xFFFFFF
+            text_opa: 80%
 
         - label:
             id: weather_pressure
-            x: 180
-            y: 140
-            width: 280
-            text: "Pressure: --- hPa"
+            x: 160
+            y: 148
+            width: 298
+            text: ""
             text_font: roboto_16
-            text_align: LEFT
-            text_color: 0xAAAAAA
+            text_align: RIGHT
+            text_color: 0xFFFFFF
+            text_opa: 65%
 
-        # TRANSPARENT LINE SEPARATOR
+        # Forecast panel: temperature curve, hour, icon, temperature
         - obj:
-            x: 20
-            y: 185
-            width: 440
-            height: 2
-            bg_color: 0xFFFFFF
-            bg_opa: 15%
+            id: forecast_panel
+            x: 15
+            y: 308
+            width: 450
+            height: 158
+            radius: 16
+            bg_color: 0x000000
+            bg_opa: 30%
             border_width: 0
+            pad_all: 0
+            scrollable: false
+            widgets:
+              - line:
+                  id: forecast_curve
+                  x: 0
+                  y: 0
+                  width: 450
+                  height: 56
+                  points:
+                    - 37, 30
+                    - 412, 30
+                  line_width: 3
+                  line_color: 0xFFD54F
+                  line_rounded: true
+                  hidden: true
+              - obj: { id: fc_dot_1, x: 32, y: 25, width: 10, height: 10, radius: 5, bg_color: 0xFFD54F, bg_opa: COVER, border_width: 0, pad_all: 0, hidden: true }
+              - obj: { id: fc_dot_2, x: 107, y: 25, width: 10, height: 10, radius: 5, bg_color: 0xFFD54F, bg_opa: COVER, border_width: 0, pad_all: 0, hidden: true }
+              - obj: { id: fc_dot_3, x: 182, y: 25, width: 10, height: 10, radius: 5, bg_color: 0xFFD54F, bg_opa: COVER, border_width: 0, pad_all: 0, hidden: true }
+              - obj: { id: fc_dot_4, x: 257, y: 25, width: 10, height: 10, radius: 5, bg_color: 0xFFD54F, bg_opa: COVER, border_width: 0, pad_all: 0, hidden: true }
+              - obj: { id: fc_dot_5, x: 332, y: 25, width: 10, height: 10, radius: 5, bg_color: 0xFFD54F, bg_opa: COVER, border_width: 0, pad_all: 0, hidden: true }
+              - obj: { id: fc_dot_6, x: 407, y: 25, width: 10, height: 10, radius: 5, bg_color: 0xFFD54F, bg_opa: COVER, border_width: 0, pad_all: 0, hidden: true }
+              - label: { id: fc_hour_1, x: 0, y: 58, width: 75, text: "", text_font: roboto_16, text_align: CENTER, text_color: 0xFFFFFF, text_opa: 75% }
+              - label: { id: fc_icon_1, x: 0, y: 80, width: 75, recolor: true, text: "", text_font: weather_icon_34, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_temp_1, x: 0, y: 120, width: 75, text: "", text_font: roboto_22, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_hour_2, x: 75, y: 58, width: 75, text: "", text_font: roboto_16, text_align: CENTER, text_color: 0xFFFFFF, text_opa: 75% }
+              - label: { id: fc_icon_2, x: 75, y: 80, width: 75, recolor: true, text: "", text_font: weather_icon_34, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_temp_2, x: 75, y: 120, width: 75, text: "", text_font: roboto_22, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_hour_3, x: 150, y: 58, width: 75, text: "", text_font: roboto_16, text_align: CENTER, text_color: 0xFFFFFF, text_opa: 75% }
+              - label: { id: fc_icon_3, x: 150, y: 80, width: 75, recolor: true, text: "", text_font: weather_icon_34, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_temp_3, x: 150, y: 120, width: 75, text: "", text_font: roboto_22, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_hour_4, x: 225, y: 58, width: 75, text: "", text_font: roboto_16, text_align: CENTER, text_color: 0xFFFFFF, text_opa: 75% }
+              - label: { id: fc_icon_4, x: 225, y: 80, width: 75, recolor: true, text: "", text_font: weather_icon_34, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_temp_4, x: 225, y: 120, width: 75, text: "", text_font: roboto_22, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_hour_5, x: 300, y: 58, width: 75, text: "", text_font: roboto_16, text_align: CENTER, text_color: 0xFFFFFF, text_opa: 75% }
+              - label: { id: fc_icon_5, x: 300, y: 80, width: 75, recolor: true, text: "", text_font: weather_icon_34, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_temp_5, x: 300, y: 120, width: 75, text: "", text_font: roboto_22, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_hour_6, x: 375, y: 58, width: 75, text: "", text_font: roboto_16, text_align: CENTER, text_color: 0xFFFFFF, text_opa: 75% }
+              - label: { id: fc_icon_6, x: 375, y: 80, width: 75, recolor: true, text: "", text_font: weather_icon_34, text_align: CENTER, text_color: 0xFFFFFF }
+              - label: { id: fc_temp_6, x: 375, y: 120, width: 75, text: "", text_font: roboto_22, text_align: CENTER, text_color: 0xFFFFFF }
 
-        # -------------------------------------------------
-        # FORECAST TITLE
-        # -------------------------------------------------
-        - label:
-            x: 0
-            y: 200
-            width: 480
-            text: "HOURLY FORECAST"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0x888888
-
-        # =================================================
-        # ROW 1 (FORECASTS 1-4)
-        # =================================================
-        - label:
-            id: fc_hour_1
-            x: 0
-            y: 230
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_1
-            x: 0
-            y: 250
-            width: 120
-            height: 55
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_1
-            x: 0
-            y: 305
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        - label:
-            id: fc_hour_2
-            x: 120
-            y: 230
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_2
-            x: 120
-            y: 250
-            width: 120
-            height: 55
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_2
-            x: 120
-            y: 305
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        - label:
-            id: fc_hour_3
-            x: 240
-            y: 230
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_3
-            x: 240
-            y: 250
-            width: 120
-            height: 55
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_3
-            x: 240
-            y: 305
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        - label:
-            id: fc_hour_4
-            x: 360
-            y: 230
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_4
-            x: 360
-            y: 250
-            width: 120
-            height: 55
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_4
-            x: 360
-            y: 305
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        # =================================================
-        # ROW 2 (FORECASTS 5-8)
-        # =================================================
-        - label:
-            id: fc_hour_5
-            x: 0
-            y: 345
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_5
-            x: 0
-            y: 365
-            width: 120
-            height: 50
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_5
-            x: 0
-            y: 420
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        - label:
-            id: fc_hour_6
-            x: 120
-            y: 345
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_6
-            x: 120
-            y: 365
-            width: 120
-            height: 50
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_6
-            x: 120
-            y: 420
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        - label:
-            id: fc_hour_7
-            x: 240
-            y: 345
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_7
-            x: 240
-            y: 365
-            width: 120
-            height: 50
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_7
-            x: 240
-            y: 420
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        - label:
-            id: fc_hour_8
-            x: 360
-            y: 345
-            width: 120
-            text: "--:--"
-            text_font: roboto_16
-            text_align: CENTER
-            text_color: 0xAAAAAA
-        - label:
-            id: fc_icon_8
-            x: 360
-            y: 365
-            width: 120
-            height: 50
-            recolor: true
-            text: "\U000F14E4"
-            text_font: weather_icon_52
-            text_align: CENTER
-            text_color: 0xFFFFFF
-        - label:
-            id: fc_temp_8
-            x: 360
-            y: 420
-            width: 120
-            text: "--°"
-            text_font: roboto_22
-            text_align: CENTER
-            text_color: 0xFFFFFF
-
-        # =================================================
-        # WEATHER PAGE SMART TOUCH AREA
-        # =================================================
+        # Touch area: off -> weather, weather -> camera, camera -> off
         - obj:
             id: weather_touch_area
             x: 0
@@ -1077,13 +1330,12 @@ lvgl:
             bg_opa: 0%
             border_width: 0
             radius: 0
-            
-            on_click:
+            on_click: &page_cycle
               - lambda: |-
                   if (id(current_page) == 0) {
-                    id(open_weather_screen).execute();
+                    id(show_weather_page).execute();
                   } else if (id(current_page) == 1) {
-                    id(open_camera_screen).execute();
+                    id(show_camera_page).execute();
                   } else {
                     id(screen_switch).turn_off();
                   }
@@ -1095,15 +1347,12 @@ lvgl:
       bg_color: 0x000000
       widgets:
         - canvas:
-            id: kamera_canvas
+            id: camera_canvas
             x: 0
             y: 0
             width: 480
             height: 480
 
-        # =================================================
-        # CAMERA PAGE SMART TOUCH AREA
-        # =================================================
         - obj:
             id: camera_touch_area
             x: 0
@@ -1113,23 +1362,77 @@ lvgl:
             bg_opa: 0%
             border_width: 0
             radius: 0
-            
-            on_click:
-              - lambda: |-
-                  if (id(current_page) == 0) {
-                    id(open_weather_screen).execute();
-                  } else if (id(current_page) == 1) {
-                    id(open_camera_screen).execute();
-                  } else {
-                    id(screen_switch).turn_off();
-                  }
+            on_click: *page_cycle
+
+        # Shown when no picture arrives
+        - label:
+            id: camera_status_label
+            align: CENTER
+            text: "Connecting..."
+            text_font: roboto_22
+            text_color: 0xFFFFFF
+            bg_color: 0x000000
+            bg_opa: 60%
+            pad_all: 10
+            radius: 8
+            hidden: true
+
+        # Button feedback message
+        - label:
+            id: button_info_label
+            align: BOTTOM_MID
+            y: -100
+            text: ""
+            text_font: roboto_18
+            text_color: 0xFFFFFF
+            bg_color: 0x000000
+            bg_opa: 60%
+            pad_all: 8
+            radius: 8
+            hidden: true
+
+        # Optional button: visible only if an entity is chosen in the "Button" setting
+        - button:
+            id: screen_button
+            align: BOTTOM_MID
+            y: -24
+            width: 260
+            height: 60
+            radius: 30
+            bg_color: 0x2E7D32
+            bg_opa: 85%
+            border_width: 0
+            hidden: true
+            on_long_press:
+              - if:
+                  condition:
+                    switch.is_on: button_hold_to_run
+                  then:
+                    - script.execute: run_button
+            on_short_click:
+              - if:
+                  condition:
+                    switch.is_on: button_hold_to_run
+                  then:
+                    - script.execute: button_hint
+                  else:
+                    - script.execute: run_button
+            widgets:
+              - label:
+                  id: screen_button_label
+                  align: CENTER
+                  text: ""
+                  text_font: roboto_22
+                  text_color: 0xFFFFFF
 
   # =======================================================
-  # LVGL BOOT
+  # LVGL STARTUP
   # =======================================================
   on_boot:
     then:
       - lambda: |-
-          id(camera_stream).set_canvas(id(kamera_canvas));
+          id(camera_stream).set_canvas(id(camera_canvas));
+          door_screen::scene().setup(id(weather_scene));
+          door_screen::scene().set_condition(id(wx_condition).state, id(sun_state).state == "below_horizon");
       - lvgl.page.show:
           id: weather_page

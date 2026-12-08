@@ -1,73 +1,140 @@
-# Smart Door Surveillance & Weather Panel
+# Door Surveillance Screen
 
-A high-performance smart home panel built on an ESP32-S3 and a MIPI RGB display (like the Waveshare variants). It features a live MJPEG camera feed (from go2rtc/Home Assistant), real-time weather with 8-hour forecasts, and capacitive touch interaction. Everything is rendered natively using the LVGL graphics library in ESPHome.
+An ESPHome door panel for an ESP32-S3 with a 480x480 RGB display. It shows a
+low-latency live camera feed when someone is at the door and an animated weather
+page when the door opens. Everything is rendered natively with LVGL, and every
+setting — including which Home Assistant entities to use — is chosen from
+dropdown menus on the device page in Home Assistant. No YAML editing is needed
+after the first flash.
 
 ## Features
 
-- 📹 **Live Camera Feed (Optimized for 2 FPS)**: Pulls an MJPEG stream directly from your local network via go2rtc. The stream is deliberately configured to **2 FPS**. This is a crucial hardware optimization that prevents the ESP32-S3 CPU from overheating, eliminates network bloat/latency, and ensures instant frame delivery as soon as the screen wakes up.
-- 🌤️ **Live Weather & Forecasts**: Fetches weather data directly from Home Assistant's `weather.get_forecasts` API, rendering beautiful Material Design icons and a gradient background.
-- 👈 **Touch Interaction**: Tap the screen to seamlessly slide between the Camera view and the Weather dashboard. Tap again to put the screen to sleep.
-- 🚪 **Automation Ready**: Exposed switches allow Home Assistant to automatically turn on the screen when a door opens (showing weather) or when motion/a doorbell is triggered (showing the camera).
-- ⚙️ **Advanced Hardware SPI Init**: Contains a custom C++ bit-banging sequence to initialize the MIPI RGB display properly through the PCA9554 I2C expander.
+- 📹 **Low-latency camera feed** — MJPEG from [go2rtc](https://github.com/AlexxIT/go2rtc),
+  decoded with Espressif's SIMD-accelerated JPEG decoder (`esp_new_jpeg`). The
+  connection stays open while the screen is off (incoming frames are discarded), so
+  the picture appears instantly when the screen wakes up. Stale frames are skipped,
+  so the panel always shows the newest one.
+- 🚶 **Opens automatically on motion** — pick one or more motion sensors; the camera
+  page opens when any of them triggers and can stay on while motion continues.
+- 🌦️ **Animated weather page** — the sky colour follows the condition and time of
+  day, clouds drift in two layers at different speeds, with rain, snow, rotating sun
+  rays, twinkling stars, fog, wind and lightning effects. A large clock and date,
+  current temperature, humidity, wind and pressure, plus a 6-step forecast with a
+  temperature curve. Works with hourly and 3-hourly forecast providers (the real
+  forecast hours are shown, and past entries are skipped). The animation runs only
+  while the weather page is visible, so it never slows down the camera.
+- 🚪 **Door sensor** — when the door opens, the screen wakes up on the weather page.
+- 🔘 **Optional on-screen button** — run a script or scene, press a button, toggle a
+  switch/light/cover or unlock a lock from the camera page (e.g. a gate opener). It is
+  hidden unless you choose an entity, and can require a long press to avoid accidents.
+- ⚙️ **Configured from Home Assistant** — entities are chosen from lists, not typed.
+  Changes apply without a reboot.
+- ☀️ **Day / night brightness** — separate sliders; `sun.sun` decides which one applies.
+- 🩺 **Diagnostics** — camera frame rate, decode errors and age of the last frame. A
+  "No camera connection" message appears on screen if the picture stops.
 
 ## Hardware
 
-| Component | Details |
+| Part | Details |
 |---|---|
-| Board | ESP32-S3 (Requires PSRAM) |
-| Display | Custom MIPI RGB (480x480) with GT911 Touch |
-| I2C Expander | PCA9554 (Controls SPI pins for Display Init) |
+| MCU | ESP32-S3 with octal PSRAM |
+| Display | 480x480 RGB panel, ST7701 driver (16-bit RGB565) |
+| Touch | GT911 (I²C 0x14) |
+| I/O expander | PCA9554 (I²C 0x20) — drives the display's init SPI pins |
+| Backlight | PWM on GPIO4 (inverted) |
 
-## Prerequisites
+The pinout in `door-surveillance-screen.yaml` matches a common 4" 480x480 ESP32-S3
+panel (I²C on GPIO47/48, RGB data on GPIO1-2/8-14/17-18/21/38-42/45-46). Adjust the
+`display`, `i2c` and `output` sections if your board differs.
 
-1. **Home Assistant** running the ESPHome add-on.
-2. A **Camera stream** accessible via MJPEG. It is highly recommended to use [go2rtc](https://github.com/AlexxIT/go2rtc) to resize the feed to 480x480 and limit it to **2 FPS**.
-3. A configured **Weather Entity** in Home Assistant that supports hourly forecasts (e.g., `weather.home`).
+## Repository layout
 
-## go2rtc Configuration (Highly Recommended)
+```
+door-surveillance-screen.yaml    ESPHome device configuration
+door_screen/door_screen.h        Helpers: HA state cache, menus, time, icons
+door_screen/weather_scene.h      Animated weather scene and forecast curve
+components/mjpeg_stream/         External component: MJPEG client + JPEG decoder
+secrets.yaml.example             Secrets used by the configuration
+go2rtc.yaml.example              Recommended go2rtc stream for the panel
+```
 
-To achieve the best performance without overheating the ESP32, you should configure a dedicated low-fps, cropped stream in your `go2rtc.yaml`. The `preload` directive is crucial here, as it keeps the stream ready in the background.
+## Installation
 
-Add the following to your `go2rtc.yaml` config:
+1. **Copy the files** into your ESPHome configuration folder (e.g. `/config/esphome/`
+   on Home Assistant), keeping the folder structure: `door-surveillance-screen.yaml`,
+   `door_screen/` and `components/mjpeg_stream/`.
+2. **Add the secrets** from `secrets.yaml.example` to your `secrets.yaml`
+   (`door_screen_api_key` must be a 32-byte base64 key — the ESPHome dashboard
+   generates one when you create a new device).
+3. **Set up the camera stream** in go2rtc (see below) and, if needed, change
+   `camera_stream_url` in the `substitutions` (you can also change it later from HA).
+4. **Flash** the device (first time over USB, then over the air).
+5. **Adopt it in Home Assistant**, then open *Settings → Devices & services → ESPHome →
+   (device) → Configure* and enable **"Allow the device to perform Home Assistant
+   actions"**. The entity lists are loaded through an action, so this is required.
+6. On the device page, under **Configuration**, choose your entities:
+
+| Setting | What it does |
+|---|---|
+| **Motion Sensors** | Multi-select. Picking a sensor adds it (✓), picking a ✓ one removes it. The first row shows a summary ("Selected: 3 sensors"). Up to ~12 sensors. |
+| **Door Sensor** | When it opens, the screen shows the weather page. |
+| **Weather** | A weather entity that supports `weather.get_forecasts` (hourly). |
+| **Button** | Optional. Leave it on "— None —" to hide the on-screen button. |
+| **Button: Hold to Run** | On: the button needs a long press. Off: a single tap. |
+| **Camera Stream URL** | MJPEG stream, 480x480. |
+| **Screen Timeout** | Seconds before the screen turns off. |
+| **Day / Night Brightness** | Backlight level before and after sunset. |
+| **Keep On While Motion** | Keeps the camera page on while motion is detected. |
+
+Other entities: **Screen** (switch), **Show Camera** / **Show Weather** (buttons),
+**Auto Screen: Camera on Motion** / **Auto Screen: Weather on Door Open** (switches to
+disable the automatic behaviour), **Front Door Motion** (combined motion state) and
+**Panel Brightness**.
+
+### How the entity lists work
+
+Home Assistant does not yet offer an entity picker for ESPHome devices, so the device
+builds its own: after connecting it asks HA to call the device's
+`esphome.<device_name>_load_entity_lists` action with a set of templates. HA renders
+them (all binary sensors, weather entities and runnable entities) and sends the lists
+back, and the device fills the dropdowns. Nothing has to be created in HA.
+
+When a selection changes, the device briefly reconnects to HA (~4 s after the change)
+so HA picks up new menu options and subscriptions. The change shows up in HA within
+20–30 seconds; meanwhile the menu may show "Unknown". The device never reboots for this.
+
+## go2rtc configuration (recommended)
+
+The ESP32-S3 can decode a small MJPEG stream quickly, but not the camera's main
+stream. Let go2rtc crop and scale the camera's **substream** to 480x480 at ~4 fps:
 
 ```yaml
 preload:
-  door_panel_stream: "video"
+  door_panel: "video"   # keep the stream warm so the first frame is instant
 
 streams:
-  # Your main camera feed (replace credentials and IP)
-  door_camera:
-    - onvif://username:password@192.168.X.X:2020
-
-  # The optimized stream for the ESP32 Panel (480x480, high quality, 2 FPS)
-  door_panel_stream:
-    - "ffmpeg:door_camera#video=mjpeg#width=480#height=480#q:v=3#fps=2"
+  door_camera_sub:
+    - rtsp://USERNAME:PASSWORD@CAMERA_IP:554/stream2   # the camera's low-res substream
+  door_panel:
+    - "ffmpeg:door_camera_sub#video=mjpeg#raw=-r 4 -q:v 6 -vf crop=ih:ih,scale=480:480"
 ```
 
-## Installation & Configuration
+Then use `http://<go2rtc-host>:1984/api/stream.mjpeg?src=door_panel` as the
+**Camera Stream URL**. Note that go2rtc ignores `#fps=` and `#q:v=` for the ffmpeg
+source; use `#raw=` as shown. A full example is in `go2rtc.yaml.example`.
 
-1. Copy the `door-surveillance-screen.yaml` contents into a new ESPHome node.
-2. Ensure you have the `materialdesignicons-webfont.ttf` file placed in a `fonts/` folder relative to your ESPHome configuration directory.
-3. Update the following placeholders in the YAML with your own details:
-   - `YOUR_API_KEY_HERE`: Your ESPHome API encryption key.
-   - `YOUR_FALLBACK_PASSWORD_HERE`: The fallback AP password.
-   - `weather.your_weather_entity_hourly`: Search and replace this with your actual Home Assistant weather entity (e.g., `weather.home`).
-   - `binary_sensor.your_door_sensor`: Search and replace with the physical door sensor entity that should trigger the screen to show the weather.
-   - `http://YOUR_GO2RTC_IP:1984/api/stream.mjpeg?src=door_panel_stream`: Update this URL to point to your live camera stream (matching the go2rtc config above).
-4. Flash the code to your ESP32-S3. 
+## How it works
 
-## Home Assistant Automations (How to Trigger)
-
-The panel uses smart routing based on the door state. To fully utilize this panel, create simple automations in Home Assistant:
-
-* **Trigger Camera via Motion/Doorbell:** Create an automation in Home Assistant that turns ON the `switch.screen` (exposed by this ESPHome device) whenever your external motion sensor or doorbell is triggered. Since the physical door is closed, the panel will smartly slide into the **Camera** view.
-* **Trigger Weather via Door Open:** This is handled natively in the YAML. When the configured `binary_sensor.your_door_sensor` opens, the screen wakes up automatically and slides into the **Weather** view.
-
-## How It Works Under the Hood
-
-- **Vacuum Background Logic**: When the screen is turned off, the ESP32 doesn't drop the connection. Instead, it silently "vacuums" and discards the incoming frames. This prevents the go2rtc server from putting ffmpeg to sleep, ensuring a fresh frame is instantly ready the millisecond you wake the screen.
-- **Sleep Mode**: The backlight turns off automatically after 30 seconds of inactivity to save power and reduce heat.
+- **Persistent stream** — the `mjpeg_stream` component reads the stream in its own
+  FreeRTOS task. While the screen is off it keeps the connection and discards data,
+  so there is no reconnect delay and go2rtc keeps ffmpeg running.
+- **Newest frame only** — a frame that arrives in under 30 ms was already waiting in
+  the TCP queue, so a newer one is right behind it; such frames are skipped.
+- **State cache** — the device subscribes to each selected entity once and keeps the
+  latest states in memory, so settings can change at runtime without a reboot.
+- **Animation budget** — the weather scene is a single LVGL timer at 20 fps that
+  only runs while the weather page is visible.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

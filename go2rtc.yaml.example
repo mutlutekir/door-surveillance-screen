@@ -1,0 +1,22 @@
+# go2rtc configuration for the Door Surveillance Screen
+# (Home Assistant: /config/go2rtc.yaml when using the go2rtc add-on)
+
+preload:
+  # Keep the panel stream running so the first frame is ready instantly
+  door_panel: "video"
+
+streams:
+  # Optional: the camera's main stream for other uses
+  door_camera:
+    - rtsp://USERNAME:PASSWORD@CAMERA_IP:554/stream1
+
+  # The camera's low-resolution substream (e.g. 640x360)
+  door_camera_sub:
+    - rtsp://USERNAME:PASSWORD@CAMERA_IP:554/stream2
+
+  # The stream for the panel: square crop, 480x480 MJPEG, 4 fps
+  # (go2rtc ignores #fps= and #q:v= for ffmpeg sources, so #raw= is used)
+  door_panel:
+    - "ffmpeg:door_camera_sub#video=mjpeg#raw=-r 4 -q:v 6 -vf crop=ih:ih,scale=480:480"
+
+# Panel URL: http://<go2rtc-host>:1984/api/stream.mjpeg?src=door_panel
